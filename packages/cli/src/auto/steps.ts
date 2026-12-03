@@ -13,8 +13,12 @@ import {
   samplesLeft,
   sampleTexts,
 } from "./fit.js";
+import { withLogo } from "./brand.js";
 import { isObject, type Json, type JsonObject, jsonIn, listOf, objectOf } from "./json.js";
 import { APPS, type Effect, handbook, WITHOUT } from "./library.js";
+import { numbersKept, rowsUnsaid, saidNumbers, UNSAID } from "./numbers.js";
+import { mainMissing, mainOf, NO_MAIN, textNulled } from "./textNull.js";
+import { cardsCapped, filledPlan, shownIn } from "./planFill.js";
 import { captionBand, cutoutAt, hasCutout, layLive, type Live, madeLive } from "./layout.js";
 import { wantsHands } from "./motion.js";
 import {
@@ -31,7 +35,7 @@ import {
   sheetText,
 } from "./plan.js";
 import { check, chosenRows, placements } from "./placements.js";
-import { lightSaid } from "./clip.js";
+import { lightSaid, readOnce } from "./clip.js";
 import { faceIn, faceSaid, handsSaid, noFingers, ridesFingers } from "./said.js";
 import { type Ask, imagePart } from "./read.js";
 import { fitStyleText } from "./preset.js";
@@ -73,9 +77,8 @@ async function mend(given: JsonObject, work: Work): Promise<JsonObject> {
     seconds: clip.seconds,
     most: mostFor(clip.seconds),
     again: AGAIN_SECONDS,
-    fingers: await noFingers(
-      chosenRows([...listOf(given.placements), ...spares], await work.effects()),
-      (a, b) => work.handsIn(a, b),
+    fingers: await noFingers(chosenRows(listOf(given.placements), await work.effects()), (a, b) =>
+      work.handsIn(a, b),
     ),
     shots: await work.shots(),
   };
@@ -85,12 +88,30 @@ async function mend(given: JsonObject, work: Work): Promise<JsonObject> {
       .filter(isObject)
       .map((r) => ({ start: Number(r.start), end: Number(r.end) }));
     if (!emptied(rows, clip.seconds, EMPTY_SECONDS)) break;
-    const tried = mended(
-      { ...right, placements: [...listOf(right.placements), spare] },
-      rules,
-    ).given;
+    const placements = [...listOf(right.placements), spare];
+    const fingers = await noFingers(chosenRows(placements, await work.effects()), (a, b) =>
+      work.handsIn(a, b),
+    );
+    const tried = mended({ ...right, placements }, { ...rules, fingers }).given;
     if (listOf(tried.placements).length > listOf(right.placements).length) right = tried;
   }
+  const counted = numbersKept(right, rules.allowed, saidNumbers(words));
+  const capped = cardsCapped(counted.given, rules.allowed);
+  const ask = work.has("plan-ask.json") ? objectOf(await work.json("plan-ask.json")) : {};
+  const filled = filledPlan(capped.given, {
+    allowed: rules.allowed,
+    words,
+    seconds: clip.seconds,
+    shots: rules.shots,
+    shown: [
+      ...new Set([
+        ...shownIn(String(objectOf(listOf(ask.parts)[0] ?? null).text ?? "")),
+        ...rules.allowed.keys(),
+      ]),
+    ],
+  });
+  right = filled.given;
+  said = [...said, ...counted.said, ...capped.said, ...filled.said];
   await work.write("mended.json", said);
   return right;
 }
@@ -121,12 +142,9 @@ function cutAhead(made: Placed[], clip: Clip, dir: string): void {
 const needsOf = (effect: Effect): string[] =>
   listOf(objectOf(effect.meta.footage).needs).map(String);
 
-/** The hands of every row that counts on them, begun at once: the finger checks first, then the fits' hand text. */
+/** The hands of every placed row that counts on them, begun at once: the finger checks first, then the fits' hand text. */
 async function handsAhead(given: JsonObject, work: Work): Promise<void> {
-  const rows = chosenRows(
-    [...listOf(given.placements), ...listOf(given.spares)],
-    await work.effects(),
-  );
+  const rows = chosenRows(listOf(given.placements), await work.effects());
   const fingers = rows.filter((row) => ridesFingers(row.effect));
   const moving = rows.filter(
     (row) => !fingers.includes(row) && wantsHands(row.effect.meta, needsOf(row.effect)),
@@ -137,6 +155,15 @@ async function handsAhead(given: JsonObject, work: Work): Promise<void> {
 
 /** Step parts: the plan model's answer checked; on ok, the fit calls' inputs. */
 export async function partsStep(work: Work, planFile: string): Promise<{ asks: string[] }> {
+  return { asks: await Promise.all((await partsBegun(work, planFile)).asks) };
+}
+
+/** The plan checked, and each fit call's input as soon as it is written: a part whose effects follow no hand
+ * does not wait for the hands read for another part. */
+export async function partsBegun(
+  work: Work,
+  planFile: string,
+): Promise<{ asks: Promise<string>[] }> {
   const answer = await answerIn(planFile);
   if (!isObject(answer)) throw new Refused("The plan is one JSON object.");
   await handsAhead(answer, work);
@@ -161,39 +188,40 @@ export async function partsStep(work: Work, planFile: string): Promise<{ asks: s
     await Promise.all(
       made.map(
         async (p) =>
-          [p.id, await lightSaid(small, (p.start + p.end) / 2, clip).catch(() => "")] as const,
+          [
+            p.id,
+            await readOnce(["light", small, (p.start + p.end) / 2, clip.width, clip.height], () =>
+              lightSaid(small, (p.start + p.end) / 2, clip),
+            ).catch(() => ""),
+          ] as const,
       ),
     ),
   );
-  const books = new Map<string, string>();
-  await Promise.all(
-    made.map(async (p) => {
-      const inside = words.filter((w) => w.end > p.start && w.start < p.end);
-      books.set(
-        p.id,
-        [
-          `== ${p.id}: ${p.effect.id} on ${p.start} to ${p.end} s (${number(p.end - p.start)} s) ==`,
-          `words, as word@seconds from the effect's start: ${inside.map((w) => `${w.text}@${Math.max(0, w.start - p.start).toFixed(2)}`).join(" ")}`,
-          `stills of these seconds: at clip seconds ${(stills.get(p.id) ?? []).join(", ")}`,
-          faceSaid(faceIn(motion, clip, p.start, p.end)),
-          wantsHands(p.effect.meta, needsOf(p.effect)) &&
-            handsSaid(await work.handsIn(p.start, p.end), p),
-          WITHOUT[p.effect.id],
-          lights.get(p.id),
-          !inside.length &&
-            `Nothing is said in these seconds; the words that come next: ${words
-              .filter((w) => w.start >= p.start)
-              .slice(0, 14)
-              .map((w) => w.text)
-              .join(" ")}`,
-          ownTexts(p.effect.template),
-          handbook(p.effect).replace(NOT_READ, ""),
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
-      );
-    }),
-  );
+  const bookOf = async (p: Placed): Promise<string> => {
+    const inside = words.filter((w) => w.end > p.start && w.start < p.end);
+    const hands = wantsHands(p.effect.meta, needsOf(p.effect))
+      ? await work.handsIn(p.start, p.end).catch(() => null)
+      : null;
+    return [
+      `== ${p.id}: ${p.effect.id} on ${p.start} to ${p.end} s (${number(p.end - p.start)} s) ==`,
+      `words, as word@seconds from the effect's start: ${inside.map((w) => `${w.text}@${Math.max(0, w.start - p.start).toFixed(2)}`).join(" ")}`,
+      `stills of these seconds: at clip seconds ${(stills.get(p.id) ?? []).join(", ")}`,
+      faceSaid(faceIn(motion, clip, p.start, p.end)),
+      hands && handsSaid(hands, p),
+      WITHOUT[p.effect.id],
+      lights.get(p.id),
+      !inside.length &&
+        `Nothing is said in these seconds; the words that come next: ${words
+          .filter((w) => w.start >= p.start)
+          .slice(0, 14)
+          .map((w) => w.text)
+          .join(" ")}`,
+      ownTexts(p.effect.template),
+      handbook(p.effect).replace(NOT_READ, ""),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  };
   const style = await work.style();
   const preset = work.preset;
   const wears = preset
@@ -201,16 +229,27 @@ export async function partsStep(work: Work, planFile: string): Promise<{ asks: s
     : style
       ? sheetText(style, await captionBand(work))
       : null;
-  const groups = partsOf(made, made.length);
-  const asks: string[] = [];
   const said = (p: Placed) =>
     words
       .filter((w) => w.end > p.start && w.start < p.end)
       .map((w) => w.text)
       .join(" ");
-  const parts: PartRow[][] = [];
-  for (const [k, rows] of groups.entries()) {
-    const some = rows.map((row) => made[row]!);
+  const groups = partsOf(made, made.length).map((rows) => rows.map((row) => made[row]!));
+  await work.write(
+    "parts.json",
+    groups.map((some) =>
+      some.map((p) => ({
+        id: p.id,
+        effect: p.effect.id,
+        start: p.start,
+        end: p.end,
+        ...(p.series ? { series: p.series } : {}),
+        said: said(p),
+      })),
+    ),
+  );
+  const asks = groups.map(async (some, k) => {
+    const books = await Promise.all(some.map(bookOf));
     const jpg = work.file(`plan-${k + 1}.jpg`);
     await tiled(
       some.map((p) => work.file(`${p.id}.jpg`)),
@@ -223,22 +262,13 @@ export async function partsStep(work: Work, planFile: string): Promise<{ asks: s
       end: p.end,
       ...(p.series ? { series: p.series } : {}),
     }));
-    const text = fitAsk(asked, some.map((p) => books.get(p.id) ?? "").join("\n\n"), wears);
+    const text = fitAsk(asked, books.join("\n\n"), wears);
     const ask: Ask = { job: "fit", parts: [{ text }, await imagePart(jpg)] };
     await work.write(`fit-ask-${k + 1}.json`, JSON.stringify(ask));
-    asks.push(work.file(`fit-ask-${k + 1}.json`));
-    parts.push(
-      some.map((p) => ({
-        id: p.id,
-        effect: p.effect.id,
-        start: p.start,
-        end: p.end,
-        ...(p.series ? { series: p.series } : {}),
-        said: said(p),
-      })),
-    );
-  }
-  await work.write("parts.json", parts);
+    return work.file(`fit-ask-${k + 1}.json`);
+  });
+  // Each is awaited later by its own fit; a failure is that fit's, never the process's.
+  for (const one of asks) one.catch(() => undefined);
   return { asks };
 }
 
@@ -262,10 +292,22 @@ export async function planned(work: Work): Promise<Placed[]> {
   return work.checked("auto-plan.json", async (given) => (await placements(given, work)).made);
 }
 
+async function closingOf(work: Work): Promise<string | null> {
+  if (!work.brand?.logo) return null;
+  const all = await planned(work);
+  return (
+    all.reduce<Placed | null>((last, p) => (!last || p.start > last.start ? p : last), null)?.id ??
+    null
+  );
+}
+
 /** A part's rows as the fit answered them, put right by code where it can be. */
 async function put(rows: PartRow[], list: Json[], work: Work): Promise<JsonObject[]> {
   const style = await work.style();
   const effects = await work.effects();
+  const closing = await closingOf(work);
+  const logoFor = (row: PartRow) =>
+    row.id === closing ? effects.get(row.effect)?.meta : undefined;
   return rows.map((row, n) => {
     const one = objectOf(list[n]);
     const effect = effects.get(row.effect);
@@ -275,12 +317,13 @@ async function put(rows: PartRow[], list: Json[], work: Work): Promise<JsonObjec
     if (style && off.length) params = inStyle(style, params, off);
     const left = samplesLeft(params, slots, defaults);
     if (left.length) params = emptied1(params, left);
+    if (effect) ({ params, slots } = textNulled(effect, { params, slots }, defaults));
     return {
       effect: row.effect,
       start: row.start,
       end: row.end,
       ...(row.series ? { series: row.series } : {}),
-      params,
+      params: withLogo(params, logoFor(row), work.brand),
       slots,
     };
   });
@@ -346,6 +389,7 @@ export async function placeStep(
   const answer = await answerIn(fitFile);
   const file = `auto-plan-${k}.json`;
   let made: JsonObject[];
+  let answered: { row: PartRow; answer: Json; at: number }[];
   if (again) {
     const before = listOf(await work.json(file)).filter(isObject);
     const one = objectOf(answer);
@@ -366,6 +410,7 @@ export async function placeStep(
       work,
     );
     if (at >= 0 && merged[0]) made[at] = merged[0];
+    answered = [{ row, answer: one, at }];
   } else {
     const list = Array.isArray(answer)
       ? answer
@@ -375,8 +420,28 @@ export async function placeStep(
     if (list.length !== rows.length)
       throw new Refused(`${rows.length} objects are asked for, ${list.length} were given`);
     made = await put(rows, list, work);
+    answered = rows.map((row, n) => ({ row, answer: list[n] ?? null, at: n }));
   }
   await work.write(file, made);
+  const effects = await work.effects();
+  const unsaid = rowsUnsaid(
+    answered.map(({ row, answer, at }) => ({
+      id: row.id,
+      effect: effects.get(row.effect),
+      answer,
+      filled: made[at] ?? null,
+    })),
+    saidNumbers(await work.words()),
+  );
+  const takenOut = new Map<string, string>();
+  for (const { row, answer, at } of answered) {
+    const effect = effects.get(row.effect);
+    const figures = unsaid.get(row.id);
+    if (figures) takenOut.set(row.id, `${UNSAID}: ${figures.join(", ")}`);
+    else if (effect && mainMissing(effect, answer, made[at] ?? null))
+      takenOut.set(row.id, `${NO_MAIN}: ${mainOf(effect)}`);
+  }
+  if (takenOut.size) await saidMended(work, takenOut, rows);
   const clip = await work.clip();
   let placed = (await placements(made, work)).made;
   let wrong = checkedRows(clip, placed);
@@ -400,7 +465,14 @@ export async function placeStep(
     wrong = checkedRows(clip, placed);
   }
   if (wrong.length && !last) throw new Refused(wrong.join("\n"));
-  const out: Omit<Placing, "layers"> = { placed: [], cutouts: [], dropped: [] };
+  const out: Omit<Placing, "layers"> = {
+    placed: [],
+    cutouts: [],
+    dropped: placed
+      .filter((p) => takenOut.has(p.id) && (!again || p.id === again))
+      .map((p) => ({ id: p.id, reason: takenOut.get(p.id) ?? "" })),
+  };
+  placed = placed.filter((p) => !takenOut.has(p.id));
   const waiting = new Set(
     cutOutOf(placed)
       .filter((p) => !hasCutout(work, p))
@@ -421,6 +493,19 @@ export async function placeStep(
     }
   }
   return { ...out, layers: await remember(work, out) };
+}
+
+/** Each effect taken out once its values were written, told beside the plan's own mending. */
+async function saidMended(
+  work: Work,
+  takenOut: Map<string, string>,
+  rows: PartRow[],
+): Promise<void> {
+  const before = work.has("mended.json") ? listOf(await work.json("mended.json")).map(String) : [];
+  const lines = [...takenOut].map(
+    ([id, why]) => `${rows.find((row) => row.id === id)?.effect ?? id} (${id}): ${why}: taken out`,
+  );
+  await work.write("mended.json", [...new Set([...before, ...lines])]);
 }
 
 /** Step cutout: the cut-out of one effect's seconds, put under it, and the effect placed. */
@@ -446,7 +531,7 @@ export async function cutoutStep(work: Work, id: string, file: string): Promise<
 let remembering: Promise<unknown> = Promise.resolve();
 
 /** What is on the timeline and what was left out, kept in the work folder; index.html laid again with all of it. */
-function remember(work: Work, out: Omit<Placing, "layers">): Promise<Layers> {
+export function remember(work: Work, out: Omit<Placing, "layers">): Promise<Layers> {
   const next = remembering.then(() => rememberNow(work, out));
   remembering = next.catch(() => undefined);
   return next;
@@ -468,6 +553,10 @@ async function rememberNow(work: Work, out: Omit<Placing, "layers">): Promise<La
   return layersOf(await layHere(work));
 }
 
+/** The effects on screen: the captions give way only to these, so the seconds of one planned and never shown, for
+ * whatever reason it was not, keep their captions. */
+export const onScreen = (live: Live[]): Placed[] => live.map((one) => one.p);
+
 /** Every effect placed so far, and the captions, on the timeline. */
 export async function layHere(work: Work): Promise<{ captions: number; live: Live[] }> {
   const here = work.has("here.json") ? objectOf(await work.json("here.json")) : {};
@@ -483,6 +572,6 @@ export async function layHere(work: Work): Promise<{ captions: number; live: Liv
     for (const p of made)
       if (p.id in notes) live.push({ p, live: true, notes: listOf(notes[p.id]).map(String) });
   }
-  const captions = await layLive(live, await planned(work), work);
+  const captions = await layLive(live, onScreen(live), work);
   return { captions, live };
 }

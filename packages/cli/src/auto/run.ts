@@ -3,16 +3,24 @@
 import { readFile } from "node:fs/promises";
 import { type Asker, AskError, asked } from "./ask.js";
 import { Cutouts } from "./cutouts.js";
+import { CUTOUT_WAIT_MS, inTime, lateReason, withoutCutouts } from "./cutoutWait.js";
 import { isObject, type Json, type JsonObject, listOf, objectOf } from "./json.js";
+import { browserFor } from "./layoutCheck.js";
+import { LayoutWatch } from "./layoutWatch.js";
+import { keptLayout, LAYOUT_FILE } from "./layoutKept.js";
 import { type Done, faultsStep, finishStep, lookStep } from "./look.js";
+import type { Mailbox } from "./mailbox.js";
+import { UNSAID } from "./numbers.js";
+import { NO_MAIN } from "./textNull.js";
 import { cutOutOf } from "./plan.js";
-import { type Ask, readStep } from "./read.js";
+import { pickedOf } from "./pick.js";
+import { type Ask, type Pick, readStep } from "./read.js";
 import {
   cutoutStep,
   type Layers,
   layersOf,
   layHere,
-  partsStep,
+  partsBegun,
   type Placing,
   placeStep,
   planned,
@@ -20,17 +28,27 @@ import {
 import type { Work } from "./work.js";
 
 export type Event =
-  | { type: "step"; step: "read" | "plan" | "place" | "cutouts" | "look"; message: string }
+  | {
+      type: "step";
+      step: "read" | "plan" | "place" | "cutouts" | "layout" | "look";
+      message: string;
+    }
   | Layers
   | Done
   | { type: "beat"; seconds: number };
 
 const BEAT_MS = 10_000;
+// A fit or a look not answered by then costs only its own effects; the plan is waited for.
+const ASK_WITHIN_MS = 50_000;
 
 export interface RunOptions {
   note?: string;
   /** Look at the effects as they play and put right once what is broken. Default off. */
   look?: boolean;
+  /** Check each effect's layout once it is in, and put right text out of the frame or under the captions. Default on. */
+  layoutCheck?: boolean;
+  /** Cut-outs asked of the server that started the run, not made here. */
+  mailbox?: Mailbox;
 }
 
 const askIn = async (file: string): Promise<Ask> => JSON.parse(await readFile(file, "utf8"));
@@ -80,18 +98,57 @@ async function runSteps(
     await work.write(name, given);
     return work.file(name);
   };
+  const fitAgain = async (
+    label: string,
+    file: string,
+    one: { id: string; part: number; ask: string },
+  ) =>
+    asked(
+      asker,
+      runId,
+      work.dir,
+      label,
+      await askIn(one.ask),
+      async (given, end) => placeStep(work, await write(file, given), one.part, end, one.id),
+      ASK_WITHIN_MS,
+    );
+  const pick: Pick = (ask, every) =>
+    asked(
+      asker,
+      runId,
+      work.dir,
+      "pick",
+      ask,
+      async (given) => pickedOf(given, every),
+      ASK_WITHIN_MS,
+    );
 
+  work.words().catch(() => undefined);
   emit({ type: "step", step: "read", message: "Reading what you say and choosing effects" });
-  const read = await readStep(work, options.note ?? "");
+  const read = await readStep(work, options.note ?? "", pick);
+  const launching =
+    options.layoutCheck === false ? null : browserFor(work.state.project).catch(() => undefined);
 
   emit({ type: "step", step: "plan", message: "Choosing effects for what you say" });
   const { asks } = await work.timed("write plan", async () =>
     asked(asker, runId, work.dir, "plan", await askIn(read.ask), async (given) =>
-      partsStep(work, await write("plan.json", given)),
+      partsBegun(work, await write("plan.json", given)),
     ),
   );
   const all = await planned(work);
-  const cutouts = new Cutouts(await work.clip(), work.dir, work.onStatus);
+  const watch = launching
+    ? new LayoutWatch(
+        work,
+        async ({ id, part, ask }) => {
+          await fitAgain(`fit ${part} layout ${id}`, `layout-${id}.json`, { id, part, ask });
+          return true;
+        },
+        await launching,
+      )
+    : null;
+  const cutouts = new Cutouts(await work.clip(), work.dir, work.onStatus, options.mailbox ?? null);
+  const cutoutsBy = Date.now() + CUTOUT_WAIT_MS;
+  const noCutout: { id: string; reason: string }[] = [];
   try {
     // The cut-outs go first: they take longest, and the values are written while they are made.
     for (const p of cutOutOf(all)) cutouts.of(p).catch(() => undefined);
@@ -102,19 +159,25 @@ async function runSteps(
     const placedIn = (placing: Placing) => {
       for (const { id, reason } of placing.dropped) left.set(id, reason);
       tellLayers(placing.layers);
+      watch?.look(
+        placing.placed
+          .map((one) => one.p.id)
+          .filter((id) => !placing.cutouts.some((cut) => cut.id === id)),
+      );
       for (const { id } of placing.cutouts) {
         const p = all.find((one) => one.id === id);
         if (!p) continue;
         waits.push(
-          cutouts
-            .of(p)
-            .then((file) => cutoutStep(work, id, file))
-            .then((done) => {
+          inTime(cutouts.of(p), cutoutsBy)
+            .then(async (file) => {
+              if (file === null) return void noCutout.push({ id, reason: lateReason });
+              const done = await cutoutStep(work, id, file);
               for (const one of done.dropped) left.set(one.id, one.reason);
               tellLayers(done.layers);
+              watch?.look(done.placed.map((one) => one.p.id));
             })
             .catch((err: unknown) => {
-              left.set(id, `its cut-out did not come: ${reasonOf(err)}`);
+              noCutout.push({ id, reason: `its cut-out did not come: ${reasonOf(err)}` });
             }),
         );
       }
@@ -124,8 +187,14 @@ async function runSteps(
         const k = n + 1;
         try {
           const placing = await work.timed(`fit ${k}`, async () =>
-            asked(asker, runId, work.dir, `fit ${k}`, await askIn(file), async (given, last) =>
-              placeStep(work, await write(`fit-${k}.json`, given), k, last),
+            asked(
+              asker,
+              runId,
+              work.dir,
+              `fit ${k}`,
+              await askIn(await file),
+              async (given, last) => placeStep(work, await write(`fit-${k}.json`, given), k, last),
+              ASK_WITHIN_MS,
             ),
           );
           placedIn(placing);
@@ -143,6 +212,25 @@ async function runSteps(
     if (waits.length)
       emit({ type: "step", step: "cutouts", message: "Waiting for the cut-outs from HeyGen" });
     await Promise.all(waits);
+    // An effect taken out as its values were written leaves its seconds to be filled, once every part is placed.
+    const takenOut = [...left.values()].some(
+      (reason) => reason.startsWith(UNSAID) || reason.startsWith(NO_MAIN),
+    );
+    if (noCutout.length || takenOut) {
+      for (const { id, reason } of noCutout) left.set(id, reason);
+      tellLayers(await withoutCutouts(work, noCutout));
+    }
+
+    if (watch) {
+      emit({ type: "step", step: "layout", message: "Checking each effect's layout" });
+      await work
+        .timed("layout", () => watch.done())
+        .catch(async (err: unknown) => {
+          unlessFatal(err);
+          await work.noted({ job: "no layout check", fault: reasonOf(err) });
+          await work.write(LAYOUT_FILE, { ...keptLayout(work), not_checked: reasonOf(err) });
+        });
+    }
 
     if (options.look === true) {
       emit({ type: "step", step: "look", message: "Looking at each effect as it plays" });
@@ -161,9 +249,17 @@ async function runSteps(
           asks.map(async (one) => {
             const id = String(one.id);
             const ask: Ask = { job: "look", parts: listOf(one.parts) as Ask["parts"] };
-            await asked(asker, runId, work.dir, `look ${id}`, ask, async (given) => {
-              answers[id] = given;
-            }).catch(unlessFatal);
+            await asked(
+              asker,
+              runId,
+              work.dir,
+              `look ${id}`,
+              ask,
+              async (given) => {
+                answers[id] = given;
+              },
+              ASK_WITHIN_MS,
+            ).catch(unlessFatal);
           }),
         );
         await work.write("look.json", answers);
@@ -173,15 +269,7 @@ async function runSteps(
         await Promise.all(
           fixing.again.map(async ({ id, part, ask }) => {
             try {
-              await asked(
-                asker,
-                runId,
-                work.dir,
-                `fit ${part} again`,
-                await askIn(ask),
-                async (given, end) =>
-                  placeStep(work, await write(`again-${id}.json`, given), part, end, id),
-              );
+              await fitAgain(`fit ${part} again ${id}`, `again-${id}.json`, { id, part, ask });
               fixed.push(id);
             } catch (err) {
               unlessFatal(err);

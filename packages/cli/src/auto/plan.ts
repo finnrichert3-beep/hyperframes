@@ -56,11 +56,12 @@ export function stylesFrom(given: Json): Style[] {
 export const mostFor = (seconds: number): number =>
   Math.max(1, Math.round((A_MINUTE[1] * seconds) / 60));
 
-export const planText = (styles: Style[]): string =>
+export const planText = (styles: Style[], own?: string): string =>
   [
     `auto-plan.json is {"style": "<id>", "key": [[12, 13], [20, 20]], "series": ["days"], "placements": [{"effect": "<id>", "start": 5.6, "end": 9.0, "series": "days"}, {"effect": "<id>", "start": 11.0, "end": 13.5}, ...]}, seconds of the clip; "series" first names them all, or is [].`,
     `First read the whole of it and see its parts: the hook, each claim, each list, each number, the last line. Then:`,
-    `"style" is one for the whole video, from what it is about and what the clip looks like (never one whose accent is the colour of the clothes or the room behind the captions). Its captions run under every word by themselves and its colours and fonts go on every effect:\n${styles.map((s) => `- ${s.id} (accent ${s.colours.accent}): ${s.look}`).join("\n")}`,
+    own ??
+      `"style" is one for the whole video, from what it is about and what the clip looks like (never one whose accent is the colour of the clothes or the room behind the captions). Its captions run under every word by themselves and its colours and fonts go on every effect:\n${styles.map((s) => `- ${s.id} (accent ${s.colours.accent}): ${s.look}`).join("\n")}`,
     `"key" names the words the captions make big, by the number of the first and the last (1 to ${KEY_WORDS} words said without a pause): the number, the name, the turn, what the sentence is about. About one in seven words, never more than ${Math.round(KEY_SHARE * 100)} of 100, and none in the seconds of a title or a takeover, which the captions leave alone.`,
     `"series" is the first thing to look for: a place the talk comes back to the same kind of thing (day one, week two, week three; step one, two and three said as sentences of their own; a number, then another number). Give all of one series one name and the same effect, each on its own seconds, so they look alike: the viewer sees it is the same thing again. A series may carry two to four effects and its effect is one that can hold each of its words. A list said in one breath is one effect that shows it all, not a series. Only when the talk never comes back to the same kind of thing does the plan have none.`,
   ].join("\n\n");
@@ -242,9 +243,10 @@ export function planWrong(
   styles: Style[],
   made: Placed[],
   words: Word[],
+  own = false,
 ): string[] {
   const wrong: string[] = [];
-  if (!styles.some((s) => s.id === given.style))
+  if (!(own && isObject(given.style)) && !styles.some((s) => s.id === given.style))
     wrong.push(
       `"style" is one of ${styles.map((s) => s.id).join(", ")}, not ${JSON.stringify(given.style ?? null)}`,
     );
@@ -300,7 +302,7 @@ export function partsOf(made: Placed[], most: number): number[][] {
 }
 
 export const sheetText = (style: Style, band: [number, number] | null): string =>
-  `The video's style, the same on every effect: ${style.look} Motion: ${style.motion}. Colours: words on the picture ${style.colours.words}, the one accent ${style.colours.accent}, a card or paper ${style.colours.paper} with ink ${style.colours.ink}. Set every colour and font value the handbook has, the template's own included, to these, plain black, white or grey, and the fonts ${style.fonts.map((f) => `"${f}"`).join(" and ")}; only what copies a real app (a phone's call, a message) keeps its own. Rows of one series get the same values, only their words, numbers and times differ.${band ? ` Captions run in y ${band[0]} to ${band[1]} of the frame: keep words and cards out of it.` : ""}`;
+  `The video's style, the same on every effect: ${style.look} Motion: ${style.motion}. Colours: words on the picture ${style.colours.words}, the one accent ${style.colours.accent}, a card or paper ${style.colours.paper} with ink ${style.colours.ink}. Set every colour value the handbook has, the template's own included, to these, plain black, white or grey, and every heading and body font to ${style.fonts.map((f) => `"${f}"`).join(" and ")}; a handwritten, decorative or code font keeps the template's own, and only what copies a real app (a phone's call, a message) keeps its own colours. Rows of one series get the same values, only their words, numbers and times differ.${band ? ` Captions run in y ${band[0]} to ${band[1]} of the frame: keep words and cards out of it.` : ""}`;
 
 const HEX = /#([0-9a-f]{3}|[0-9a-f]{6})(?:[0-9a-f]{2})?\b/gi;
 const NEUTRAL = 24;
@@ -309,6 +311,12 @@ const rgbOf = (hex: string) =>
     ? [...hex].map((c) => parseInt(c + c, 16))
     : [0, 2, 4].map((k) => parseInt(hex.slice(k, k + 2), 16));
 const apart = (a: number[], b: number[]) => Math.max(...a.map((v, k) => Math.abs(v - (b[k] ?? 0))));
+
+// A handwritten, decorative or code face is the effect's own look: the style sets headings and body only.
+const OWN_KEY = /hand|script|marker|scrawl|doodle|deco|mono|code/i;
+const OWN_FAMILY =
+  /mono|code|courier|consol|menlo|hand|marker|script|caveat|kalam|gochi|indie flower|permanent|shadows into|architects|rock salt|reenie|nanum pen|gloria|sketch|comic/i;
+const ownFace = (key: string, value: string) => OWN_KEY.test(key) || OWN_FAMILY.test(value);
 
 /** The colours and fonts a row has that its video's style has not. */
 export function offStyle(style: Style, params: Json): string[] {
@@ -332,7 +340,12 @@ export function offStyle(style: Style, params: Json): string[] {
       )
         off.add(whole);
     }
-    if (value && isFont(key, under) && !style.fonts.some((f) => plain(value).startsWith(plain(f))))
+    if (
+      value &&
+      isFont(key, under) &&
+      !ownFace(key, value) &&
+      !style.fonts.some((f) => plain(value).startsWith(plain(f)))
+    )
       off.add(value);
   };
   walk(params, "", "");

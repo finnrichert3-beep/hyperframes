@@ -1,10 +1,12 @@
 // A run's work folder: what each step reads of the steps before it. Every step is a command of its own (the server runs
 // them one at a time, with the model calls in between), so what they share is written here, never held in memory.
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { BodyReader } from "./body.js";
+import { busyWith } from "./mailbox.js";
 import { selfCommand } from "./cutouts.js";
 import { type Clip, clipOf, cutsIn, refuse, smallOf, wordsOf } from "./clip.js";
 import { appendTo, isOwnFile, ownOrMissing, workFolder, writeOver } from "./output.js";
@@ -12,9 +14,13 @@ import { Refused } from "./refused.js";
 import { type Json, type JsonObject, listOf, objectOf, readJson, round } from "./json.js";
 import { type Effect, type LibraryVersion, libraryVersion, pool } from "./library.js";
 import { isMotion, type Motion, readHeads, readMotion } from "./motion.js";
+import { BRAND_FILE, type Brand, brandOf, ownStyle } from "./brand.js";
 import { type Placed, type Style, stylesFrom } from "./plan.js";
 import { isCaption, type Preset, presetAt } from "./preset.js";
 import type { Word } from "./words.js";
+
+// Stages that wait on a model's answer: a round whose only stages going are these can move no further on its own.
+const WAITS = /^(pick|write plan|layout|fit \d+|look \d+)$/;
 
 export interface State extends Partial<LibraryVersion> {
   project: string;
@@ -27,13 +33,15 @@ export interface State extends Partial<LibraryVersion> {
 
 export class Work {
   private clipKept: Clip | null = null;
-  private wordsKept: Word[] | null = null;
+  private wordsKept: Promise<Word[]> | null = null;
+  private smallKept: Promise<string> | null = null;
   private motionKept: Motion | null = null;
   private readonly handsKept = new Map<string, Promise<Motion>>();
   private readerKept: BodyReader | null = null;
   private presetKept: Preset | null | undefined = undefined;
   private effectsKept: Promise<Map<string, Effect>> | null = null;
   private stylesKept: Promise<Style[]> | null = null;
+  private brandKept: Brand | null = null;
   private readonly checkedKept = new Map<string, { text: string; made: Promise<Placed[]> }>();
 
   constructor(
@@ -113,13 +121,14 @@ export class Work {
   }
 
   async words(): Promise<Word[]> {
-    this.wordsKept ??= await wordsOf(
-      this.state.project,
-      await this.clip(),
-      this.file("transcript.json"),
-      (clip, into) => transcribe(this.state.project, clip, into),
-      Number(process.env.HF_AUTO_TRANSCRIPT_WAIT) || 0,
+    this.wordsKept ??= this.clip().then((clip) =>
+      this.timed("transcribe", () =>
+        wordsOf(clip, this.file("transcript.json"), (from, into) =>
+          transcribe(this.state.project, from, into),
+        ),
+      ),
     );
+    this.wordsKept.catch(() => (this.wordsKept = null));
     return this.wordsKept;
   }
 
@@ -133,7 +142,8 @@ export class Work {
       }
     }
     const clip = await this.clip();
-    const made = await this.timed("heads", () => readHeads(this.reader, clip.path, clip.seconds));
+    const small = await this.small();
+    const made = await this.timed("heads", () => readHeads(this.reader, small, clip.seconds));
     await this.write("motion.json", made);
     this.motionKept = made;
     return made;
@@ -143,8 +153,13 @@ export class Work {
     const key = `${from}-${to}`;
     const kept = this.handsKept.get(key);
     if (kept) return kept;
-    const reading = this.clip().then((clip) =>
-      this.timed("hands", () =>
+    const file = `hands-${key}.json`;
+    const reading = this.clip().then(async (clip) => {
+      if (this.has(file)) {
+        const kept = await this.json(file);
+        if (isMotion(kept)) return kept;
+      }
+      const made = await this.timed("hands", () =>
         readMotion(
           this.reader,
           clip.path,
@@ -153,8 +168,10 @@ export class Work {
           clip.width,
           clip.height,
         ),
-      ),
-    );
+      );
+      await this.write(file, made);
+      return made;
+    });
     this.handsKept.set(key, reading);
     reading.catch(() => this.handsKept.delete(key));
     return reading;
@@ -162,13 +179,18 @@ export class Work {
 
   async shots(): Promise<number[]> {
     if (this.has("cuts.json")) return listOf(await this.json("cuts.json")).map(Number);
-    const found = await this.timed("shots", async () => cutsIn(await this.clip()));
+    const small = await this.small();
+    const found = await this.timed("shots", () => cutsIn(small));
     await this.write("cuts.json", found);
     return found;
   }
 
-  async small(): Promise<string> {
-    return smallOf(await this.clip(), this.dir);
+  small(): Promise<string> {
+    this.smallKept ??= this.clip().then((clip) =>
+      this.timed("small", () => smallOf(clip, this.dir)),
+    );
+    this.smallKept.catch(() => (this.smallKept = null));
+    return this.smallKept;
   }
 
   /** The style preset this run is in, or null. */
@@ -215,10 +237,20 @@ export class Work {
     return made;
   }
 
-  /** The style the plan chose for this video. */
+  get brand(): Brand | null {
+    if (!this.brandKept && this.has(BRAND_FILE)) {
+      const kept = objectOf(JSON.parse(readFileSync(this.file(BRAND_FILE), "utf8")));
+      this.brandKept = brandOf(this.state.project, String(kept.block ?? ""));
+    }
+    return this.brandKept;
+  }
+
+  /** The style the plan chose for this video, or made from the project's brand. */
   async style(): Promise<Style | null> {
     const chosen = this.has("chosen.json") ? objectOf(await this.json("chosen.json")) : {};
-    return (await this.styles()).find((s) => s.id === chosen.style) ?? null;
+    const styles = await this.styles();
+    if (this.brand) return ownStyle(chosen.style ?? null, this.brand, styles);
+    return styles.find((s) => s.id === chosen.style) ?? null;
   }
 
   async key(): Promise<number[][]> {
@@ -229,7 +261,7 @@ export class Work {
   async timed<T>(stage: string, work: () => Promise<T>): Promise<T> {
     const from = Date.now();
     try {
-      return await work();
+      return await (WAITS.test(stage) ? work() : busyWith(work));
     } finally {
       await appendTo(
         this.file("times.jsonl"),
